@@ -22,6 +22,10 @@
     --s-onsea:#2a78d6;
     --s-booking:#6da7ec;
     --s-coordinando:#eb6834;
+    --c-verde:#0ca30c;
+    --c-amarillo:#eda100;
+    --c-rojo:#d03b3b;
+    --c-sinnec:#9a9893;
   }
   *{box-sizing:border-box;}
   body{margin:0;background:var(--page);color:var(--text-primary);font-family:system-ui,-apple-system,"Segoe UI",sans-serif;}
@@ -304,19 +308,70 @@ const NEEDED_HEADERS = ["MARCA","PRODUCTO","MODELO","CANTIDAD","ESTADO"];
 // Excluye producto/modelo con palabra CAJA(S), REPUESTO(S), MUESTRA(S)
 const EXCLUDE_RE = /\b(CAJAS?|REPUESTOS?|MUESTRAS?)\b/;
 const MIN_YEAR = 2026; // solo entregas con ingreso desde este año (sin fecha se muestra aparte)
+const EXCLUDE_BY_COUNTRY = { CL: /\bPISTON\b/ }; // Chile: sacar repuestos de pistón
+const NEC_HEADERS = ['NECESIDAD VENTAS','NECESIDAD DE VENTAS','NECESIDAD DE VENTA','NECESIDAD VENTA'];
+const MES_IDX = {ENERO:0,FEBRERO:1,MARZO:2,ABRIL:3,MAYO:4,JUNIO:5,JULIO:6,AGOSTO:7,SEPTIEMBRE:8,SETIEMBRE:8,OCTUBRE:9,NOVIEMBRE:10,DICIEMBRE:11};
+// Semáforo entrega vs necesidad de ventas
+const SEM = {
+  VERDE:   {label:'A tiempo (antes del mes de necesidad o ≤ día 15)', short:'A tiempo', color:'var(--c-verde)'},
+  AMARILLO:{label:'Riesgo (día 16-25 del mes de necesidad)', short:'Riesgo', color:'var(--c-amarillo)'},
+  ROJO:    {label:'Tarde (> día 25 o mes posterior)', short:'Tarde', color:'var(--c-rojo)'},
+  SINNEC:  {label:'Sin necesidad de ventas / sin fecha', short:'Sin dato', color:'var(--c-sinnec)'}
+};
+// Celda por % de CANTIDAD (sin dato no cuenta): verde si A tiempo ≥ 85%; amarillo si A tiempo + Riesgo ≥ 85%; si no rojo.
+const SEM_UMBRAL = 0.85;
+function aggSem(q){
+  const v = q.VERDE||0, a = q.AMARILLO||0, r = q.ROJO||0, base = v+a+r;
+  if(!base) return {sem: (q.SINNEC ? 'SINNEC' : null), pv:0, pa:0, pr:0};
+  const pv = v/base, pa = a/base, pr = r/base;
+  const sem = pv >= SEM_UMBRAL - 1e-9 ? 'VERDE' : (pv+pa >= SEM_UMBRAL - 1e-9 ? 'AMARILLO' : 'ROJO');
+  return {sem, pv, pa, pr};
+}
+function semPctText(q){
+  const s = aggSem(q);
+  if(!s.sem) return '';
+  const pct = (x)=>Math.round(x*100)+'%';
+  let t = s.sem==='SINNEC' ? 'Sin necesidad de ventas / sin fecha' : 'A tiempo '+pct(s.pv)+' · Riesgo '+pct(s.pa)+' · Tarde '+pct(s.pr);
+  if(s.sem!=='SINNEC' && q.SINNEC) t += ' · ('+Math.round(q.SINNEC).toLocaleString('es-AR')+' u sin dato, no cuentan)';
+  return t;
+}
+// "MARZO.2027"; "ABRIL Y MAYO.2027" → primer mes. También acepta celda fecha.
+function parseNecesidad(cell){
+  if(!cell) return null;
+  const s = String((cell.f!=null && cell.f!=='') ? cell.f : (cell.v==null ? '' : cell.v)).trim().toUpperCase();
+  const m = s.match(/^([A-Z]+)(?:\s*(?:Y|\/|-|,)\s*[A-Z]+)*\s*[.\-\/ ]\s*(\d{4})$/);
+  if(m && (m[1] in MES_IDX)){ const y=+m[2], mo=MES_IDX[m[1]]; return {y, m:mo, label:MESES[mo]+' '+y}; }
+  let d = null;
+  if(typeof cell.v==='string'){ const md = cell.v.match(/^Date\((\d+),(\d+),(\d+)/); if(md) d = new Date(Date.UTC(+md[1], +md[2], +md[3])); }
+  if(!d){ const md = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/); if(md){ let y=+md[3]; if(y<100) y+=2000; d = new Date(Date.UTC(y, +md[2]-1, +md[1])); } }
+  if(d && d.getUTCFullYear()>=2000) return {y:d.getUTCFullYear(), m:d.getUTCMonth(), label:MESES[d.getUTCMonth()]+' '+d.getUTCFullYear()};
+  return null;
+}
+function classifySem(d, nec){
+  if(!d || !nec) return 'SINNEC';
+  if(d < new Date(Date.UTC(nec.y, nec.m, 1))) return 'VERDE';
+  if(d.getUTCFullYear()===nec.y && d.getUTCMonth()===nec.m){
+    const day = d.getUTCDate();
+    if(day<=15) return 'VERDE';
+    if(day<=25) return 'AMARILLO';
+  }
+  return 'ROJO';
+}
 const STATE_DEFS = [
   {key:"ENTREGADO", label:"Entregado", tokens:["ENTREGADO"], color:"var(--s-oficializado)"}
 ];
 const MESES = ["Enero","Febrero","Marzo","Abril","Mayo","Junio","Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"];
 const COUNTRIES = [
-  {code:'AR', name:'Argentina', flag:'🇦🇷', sheetId:'1Uv_dFJEiyKUqN5J38mgrHAWF8M3j_RJYBWHvr8z5Np4', sheetName:'STATUS COMEX', fechaDepositoCol:'INGRESO DEPOSITO', ready:true},
+  // Argentina se divide por CONSIGNEE (AMI / HIDROAL); el popup de contenedor muestra ambas empresas
+  {code:'AR_AMI', name:'Argentina · AMI', consignee:'AMI', flag:'🇦🇷', sheetId:'1Uv_dFJEiyKUqN5J38mgrHAWF8M3j_RJYBWHvr8z5Np4', sheetName:'STATUS COMEX', fechaDepositoCol:'INGRESO DEPOSITO', ready:true},
+  {code:'AR_HID', name:'Argentina · Hidroal', consignee:'HIDROAL', flag:'🇦🇷', sheetId:'1Uv_dFJEiyKUqN5J38mgrHAWF8M3j_RJYBWHvr8z5Np4', sheetName:'STATUS COMEX', fechaDepositoCol:'INGRESO DEPOSITO', ready:true},
   {code:'CL', name:'Chile', flag:'🇨🇱', sheetId:'1ELfFcCmz7xlDYC8E71ybNrjs_zvlLafxfCDsRzlxwbw', sheetGid:'44719060', fechaDepositoCol:'LIBERACION DE LOTE / DEPO', ready:true},
   {code:'UY', name:'Uruguay', flag:'🇺🇾', sheetId:'18fHPhli2v4MOB3DMVMY1BY7pSmBjlZRliQvvkv18vCg', sheetGid:'399342286', fechaDepositoCol:'ENTREGA DEPOSITO', ready:true},
   {code:'CO', name:'Colombia', flag:'🇨🇴', sheetId:'1QyQK6_9itUUqoghg7DvqHnPT3SpILlNaolSHzQO8f0o', sheetGid:'0', fechaDepositoCol:'INGRESO DEPOSITO', ready:true}
 ];
 let CURRENT_COUNTRY = null;
 function currentCountry(){ return COUNTRIES.find(c=>c.code===CURRENT_COUNTRY); }
-function lsKey(code){ return 'seguimiento_embarques_entregado_v1_'+code; }
+function lsKey(code){ return 'seguimiento_embarques_entregado_v2_'+code; }
 
 let ROWS = [];
 let META = {filename:"", loadedAt:null, totalSheetRows:0, pipelineRows:0};
@@ -394,6 +449,8 @@ function parseGvizTable(headerTable, dataTable, filename, opts){
     if(alt.length===1) cols[fechaCol] = cols[alt[0]];
   }
   const gofKey = Object.keys(cols).find(k=>k.includes('SALIDA DE PUERTO'));
+  const necKey = NEC_HEADERS.find(h=>h in cols) || Object.keys(cols).find(k=>k.startsWith('NECESIDAD'));
+  const extraExclude = opts.countryCode ? EXCLUDE_BY_COUNTRY[opts.countryCode] : null;
   const requiredHeaders = NEEDED_HEADERS.concat([fechaCol]);
   const missing = requiredHeaders.filter(h=>!(h in cols));
   if(missing.length) throw new Error("No se encontraron estas columnas en Google Sheets: "+missing.join(", "));
@@ -430,9 +487,12 @@ function parseGvizTable(headerTable, dataTable, filename, opts){
     const producto = txt(get("PRODUCTO"), "(sin producto)");
     const modeloRaw = txt(get("MODELO"), "");
     if(EXCLUDE_RE.test(producto.toUpperCase()) || EXCLUDE_RE.test(modeloRaw.toUpperCase())) continue;
+    if(extraExclude && (extraExclude.test(producto.toUpperCase()) || extraExclude.test(modeloRaw.toUpperCase()))) continue;
     const fecha = parseGvizDate(get(fechaCol));
     if(fecha && fecha.getUTCFullYear() < MIN_YEAR) continue; // sin fecha se muestra en columna "Sin fecha"
     pipelineCount++;
+    const nec = necKey ? parseNecesidad((dataTable.rows[r].c||[])[cols[necKey]]) : null;
+    const sem = classifySem(fecha, nec);
     rows.push({
       producto,
       modelo: txt(get("MODELO"), "(sin modelo)"),
@@ -440,7 +500,10 @@ function parseGvizTable(headerTable, dataTable, filename, opts){
       estado: st,
       cantidad: num(get("CANTIDAD")),
       fecha,
+      sem,
+      necLabel: nec ? nec.label : '',
       ...deriveDateFields(fecha),
+      consignee: ("CONSIGNEE" in cols) ? txt(get("CONSIGNEE"), "").toUpperCase() : "",
       nroContenedor: txt(get("NRO CONTENEDOR"), ""),
       tipoContenedor: txt(get("TIPO CONTENEDOR"), ""),
       forwarder: txt(get("FORWARDER"), ""),
@@ -671,24 +734,26 @@ function renderCards(filtered){
   document.getElementById('cantSub').textContent = (active? 'segun filtro aplicado' : 'todas las unidades entregadas') + ' · ' + filtered.length + ' registros';
 }
 
-function cellContent(v, estadosSet){
+// q = {VERDE:cant, AMARILLO:cant, ROJO:cant, SINNEC:cant} → círculo por % de cantidad
+function cellContent(v, q){
   const wrap = document.createElement('span');
-  wrap.style.cssText = 'display:inline-flex; align-items:center; gap:3px; justify-content:flex-end; width:100%;';
+  wrap.style.cssText = 'display:inline-flex; align-items:center; gap:4px; justify-content:flex-end; width:100%;';
   const txt = document.createElement('span'); txt.textContent = fmtInt(v);
   wrap.appendChild(txt);
-  STATE_DEFS.filter(d=>estadosSet && estadosSet.has(d.key)).forEach(d=>{
+  const s = aggSem(q||{});
+  if(s.sem){
     const dot = document.createElement('span');
-    dot.style.cssText = 'display:inline-block;width:7px;height:7px;border-radius:50%;background:'+d.color+';flex:none;';
-    dot.title = d.label;
+    dot.style.cssText = 'display:inline-block;width:8px;height:8px;border-radius:50%;background:'+SEM[s.sem].color+';flex:none;';
     wrap.appendChild(dot);
-  });
+    wrap.title = semPctText(q);
+  }
   return wrap;
 }
 
 function renderStateLegend(){
   const el = document.getElementById('stateLegend');
-  el.innerHTML = '';
-  STATE_DEFS.forEach(d=>{
+  el.innerHTML = '<span style="font-size:11.5px;color:var(--text-secondary);font-weight:700;">Entrega vs necesidad de ventas (celda verde si ≥ 85% de la cantidad llegó a tiempo):</span>';
+  Object.values(SEM).forEach(d=>{
     const item = document.createElement('span');
     item.style.cssText = 'display:inline-flex; align-items:center; gap:4px; margin-left:14px;';
     const dot = document.createElement('span');
@@ -721,16 +786,17 @@ function buildGroups(filtered){
   const groupMap = new Map();
   filtered.forEach(r=>{
     const key = r.producto+'||'+r.modelo;
-    if(!groupMap.has(key)) groupMap.set(key, {producto:r.producto, modelo:r.modelo, months:{}, monthEstados:{}, sinFecha:0, sinFechaEstados:new Set(), total:0});
+    if(!groupMap.has(key)) groupMap.set(key, {producto:r.producto, modelo:r.modelo, months:{}, monthEstados:{}, sinFecha:0, sinFechaEstados:{}, total:0});
     const g = groupMap.get(key);
     g.total += r.cantidad;
+    const sem = r.sem || 'SINNEC';
     if(r.monthKey){
       g.months[r.monthKey] = (g.months[r.monthKey]||0) + r.cantidad;
-      if(!g.monthEstados[r.monthKey]) g.monthEstados[r.monthKey] = new Set();
-      g.monthEstados[r.monthKey].add(r.estado);
+      if(!g.monthEstados[r.monthKey]) g.monthEstados[r.monthKey] = {};
+      g.monthEstados[r.monthKey][sem] = (g.monthEstados[r.monthKey][sem]||0) + r.cantidad;
     } else {
       g.sinFecha += r.cantidad;
-      g.sinFechaEstados.add(r.estado);
+      g.sinFechaEstados[sem] = (g.sinFechaEstados[sem]||0) + r.cantidad;
     }
   });
   return [...groupMap.values()].sort((a,b)=> a.producto.localeCompare(b.producto,'es') || a.modelo.localeCompare(b.modelo,'es'));
@@ -1043,7 +1109,7 @@ function groupContainers(filtered){
       if(!cur.gof) cur.gof = r.gof||'';
       g.despachos.set(r.despacho, cur);
     }
-    g.items.push({producto:r.producto, modelo:r.modelo, cantidad:r.cantidad, estado:r.estado, monthKey:r.monthKey, despacho:r.despacho||'', gof:r.gof||''});
+    g.items.push({producto:r.producto, modelo:r.modelo, cantidad:r.cantidad, estado:r.estado, sem:r.sem||'SINNEC', consignee:r.consignee||'', necLabel:r.necLabel||'', fecha:r.fecha, monthKey:r.monthKey, despacho:r.despacho||'', gof:r.gof||''});
   });
   const groups = [...map.values()];
   groups.forEach(g=>{
@@ -1121,7 +1187,15 @@ function buildContainerBlock(key, g, highlightFn){
   const itemsTable = document.createElement('table'); itemsTable.className = 'cont-items';
   const ith = document.createElement('tr');
   const multiDesp = !!(g.despachos && g.despachos.size>1);
-  ['','Producto','Modelo','Cantidad','Estado'].concat(multiDesp?['Despacho']:[]).forEach(h=>{ const th=document.createElement('th'); th.textContent=h; ith.appendChild(th); });
+  const consSet = [...new Set(g.items.map(it=>it.consignee).filter(Boolean))].sort();
+  const multiCons = consSet.length > 1;
+  if(multiCons){
+    const note = document.createElement('div');
+    note.style.cssText = 'background:#eef2fb; color:#1f3a6e; border-radius:6px; padding:5px 10px; margin-bottom:8px; font-size:12.5px; font-weight:600;';
+    note.textContent = 'Contenedor compartido: '+consSet.join(' + ');
+    block.appendChild(note);
+  }
+  ['','Producto','Modelo','Cantidad','Necesidad ventas','Ingreso depósito'].concat(multiCons?['Consignee']:[]).concat(multiDesp?['Despacho']:[]).forEach(h=>{ const th=document.createElement('th'); th.textContent=h; ith.appendChild(th); });
   itemsTable.appendChild(ith);
   let totalCant = 0;
   g.items.forEach(it=>{
@@ -1129,13 +1203,15 @@ function buildContainerBlock(key, g, highlightFn){
     const itr = document.createElement('tr');
     if(highlightFn && highlightFn(it)) itr.className = 'this-row';
     const dotTd = document.createElement('td');
-    const stDef = STATE_DEFS.find(d=>d.key===it.estado);
-    if(stDef){ const dot=document.createElement('span'); dot.style.cssText='display:inline-block;width:7px;height:7px;border-radius:50%;background:'+stDef.color+';'; dot.title=stDef.label; dotTd.appendChild(dot); }
+    const stDef = SEM[it.sem];
+    if(stDef){ const dot=document.createElement('span'); dot.style.cssText='display:inline-block;width:8px;height:8px;border-radius:50%;background:'+stDef.color+';'; dot.title=stDef.label; dotTd.appendChild(dot); }
     itr.appendChild(dotTd);
     const tdP = document.createElement('td'); tdP.textContent = it.producto; itr.appendChild(tdP);
     const tdM = document.createElement('td'); tdM.textContent = it.modelo; itr.appendChild(tdM);
     const tdC = document.createElement('td'); tdC.className='num'; tdC.textContent = fmtInt(it.cantidad); itr.appendChild(tdC);
-    const tdE = document.createElement('td'); tdE.textContent = stDef ? stDef.label : it.estado; itr.appendChild(tdE);
+    const tdN = document.createElement('td'); tdN.textContent = it.necLabel || '—'; itr.appendChild(tdN);
+    const tdE = document.createElement('td'); tdE.textContent = it.fecha ? fmtDateFull(it.fecha) : '—'; itr.appendChild(tdE);
+    if(multiCons){ const tdK = document.createElement('td'); tdK.textContent = it.consignee||'—'; tdK.style.fontWeight = '600'; itr.appendChild(tdK); }
     if(multiDesp){ const tdD = document.createElement('td'); tdD.textContent = it.despacho||'—'; tdD.style.whiteSpace = 'nowrap'; itr.appendChild(tdD); }
     itemsTable.appendChild(itr);
   });
@@ -1143,7 +1219,8 @@ function buildContainerBlock(key, g, highlightFn){
   const tfr = document.createElement('tr');
   const tdBlank = document.createElement('td'); tdBlank.colSpan=3; tdBlank.textContent='Total contenedor'; tfr.appendChild(tdBlank);
   const tdTC = document.createElement('td'); tdTC.className='num'; tdTC.textContent = fmtInt(totalCant); tfr.appendChild(tdTC);
-  const tdBlank2 = document.createElement('td'); tfr.appendChild(tdBlank2);
+  tfr.appendChild(document.createElement('td')); tfr.appendChild(document.createElement('td'));
+  if(multiCons) tfr.appendChild(document.createElement('td'));
   if(multiDesp) tfr.appendChild(document.createElement('td'));
   tfoot.appendChild(tfr);
   itemsTable.appendChild(tfoot);
@@ -1171,11 +1248,13 @@ function openContainerModal(producto, modelo, monthKey, filtered){
     return;
   }
 
-  const allGroups = groupContainers(filtered);
+  // contenedor completo: incluye mercadería del otro consignee (AR)
+  const allGroups = groupContainers(ALL_ROWS);
+  const cc = currentCountry();
   keys.forEach(key=>{
     const g = allGroups.find(x=>x.key===key);
     if(!g) return;
-    const block = buildContainerBlock(key, g, it=>it.producto===producto && it.modelo===modelo && (it.monthKey||null)===monthKey);
+    const block = buildContainerBlock(key, g, it=>it.producto===producto && it.modelo===modelo && (it.monthKey||null)===monthKey && (!cc || !cc.consignee || it.consignee===cc.consignee));
     body.appendChild(block);
   });
 
@@ -1222,8 +1301,11 @@ function showDashboard(){
   document.getElementById('dashboard').style.display = 'block';
 }
 
+let ALL_ROWS = [];   // todas las filas del país (ambos consignee en AR) → popup de contenedor
 function loadIntoState(rows, meta){
-  ROWS = rows;
+  ALL_ROWS = rows;
+  const cc = currentCountry();
+  ROWS = (cc && cc.consignee) ? rows.filter(r=>r.consignee===cc.consignee) : rows;
   META = meta;
   FILTER_OPTIONS = buildFilterOptions(ROWS);
   filters = resetFiltersToAll(FILTER_OPTIONS);
@@ -1233,14 +1315,14 @@ function loadIntoState(rows, meta){
   const d = meta.loadedAt;
   const ts = d.toLocaleDateString('es-AR')+' '+d.toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit'});
   document.getElementById('loadStatus').textContent = meta.filename+' · '+ts;
-  document.getElementById('footNote').textContent = 'Fuente: hoja "'+meta.sheetName+'" · '+meta.pipelineRows+' de '+meta.totalSheetRows+' filas totales en estado ENTREGADO desde 2026 (sin cajas/repuestos/muestras) · columnas por mes de ingreso a depósito · Ultima carga: '+ts;
+  document.getElementById('footNote').textContent = 'Fuente: hoja "'+meta.sheetName+'"'+((cc && cc.consignee) ? ' · consignee '+cc.consignee : '')+' · '+ROWS.length+' de '+meta.totalSheetRows+' filas totales en estado ENTREGADO desde 2026 (sin cajas/repuestos/muestras) · columnas por mes de ingreso a depósito · Ultima carga: '+ts;
   showDashboard();
 }
 
 function persist(){
   if(!CURRENT_COUNTRY) return;
   try{
-    localStorage.setItem(lsKey(CURRENT_COUNTRY), JSON.stringify({rows:ROWS, meta:{...META, loadedAt:META.loadedAt.toISOString()}}));
+    localStorage.setItem(lsKey(CURRENT_COUNTRY), JSON.stringify({rows:ALL_ROWS, meta:{...META, loadedAt:META.loadedAt.toISOString()}}));
   }catch(e){ console.warn('No se pudo guardar cache local', e); }
 }
 
@@ -1286,6 +1368,7 @@ async function fetchFromGoogleSheets(opts){
     if(stale()) return;
     const {rows, meta} = parseGvizTable(headerData.table, bodyData.table, 'Google Sheets (en vivo)', {
       fechaDepositoCol: country.fechaDepositoCol,
+      countryCode: country.code,
       sheetLabel: country.sheetName || ('hoja gid '+country.sheetGid)
     });
     const prevRows = loadPreviousSnapshot(country.code);
