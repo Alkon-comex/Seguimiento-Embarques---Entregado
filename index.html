@@ -306,7 +306,7 @@
 <script>
 const NEEDED_HEADERS = ["MARCA","PRODUCTO","MODELO","CANTIDAD","ESTADO"];
 // Excluye producto/modelo con palabra CAJA(S), REPUESTO(S), MUESTRA(S)
-const EXCLUDE_RE = /\b(CAJAS?|REPUESTOS?|MUESTRAS?)\b/;
+const EXCLUDE_RE = /MUESTRA|REPUESTO|SPARE\s*PART|CAJA/;   // contiene, en producto o modelo
 const MIN_YEAR = 2026; // solo entregas con ingreso desde este año (sin fecha se muestra aparte)
 const EXCLUDE_BY_COUNTRY = { CL: /\bPISTON\b/ }; // Chile: sacar repuestos de pistón
 const NEC_HEADERS = ['NECESIDAD VENTAS','NECESIDAD DE VENTAS','NECESIDAD DE VENTA','NECESIDAD VENTA'];
